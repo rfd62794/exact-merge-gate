@@ -72,12 +72,16 @@ class Facts:
 
     head: str | None
     builder: str | None
+    """Who built the head (for a pull request, usually its author)."""
     repo: str | None = None
     reports: tuple = ()
     """Reports the store holds for this head (anything, including garbage)."""
     other_shas: tuple = ()
     """Shas the store holds reports for besides the head, so "head moved" can be said."""
     lookup_errors: tuple = ()
+    co_builders: tuple = ()
+    """Anyone else who wrote or committed part of the change, such as every commit author on
+    a pull request. The verifier must be independent of each of them as well."""
 
 
 @dataclass(frozen=True)
@@ -118,7 +122,7 @@ def same_party(a: str, b: str, ids: Identities) -> bool:
 
 def _proof_problem(
     report: dict,
-    builder: str | None,
+    builders: list[str],
     trust: TrustStore,
     ids: Identities,
     policy: Policy,
@@ -158,13 +162,15 @@ def _proof_problem(
     if problem:
         return problem
     claimed = norm_name(report.get("builder"))
-    for name, source in ((builder, ""), (claimed, " named in the report")):
+    named = [(name, "") for name in builders] + [(claimed, " named in the report")]
+    for name, source in named:
         if name and same_party(who, name, ids):
             if who == name:
                 return f"self-verification: verifier {who} is the builder{source}"
             return f"verifier {who} shares a machine or install with builder {name}{source}"
-    if builder and claimed and not same_party(claimed, builder, ids):
-        return f"the report names builder {claimed}, but the head was built by {builder}"
+    if builders and claimed and not any(same_party(claimed, b, ids) for b in builders):
+        return (f"the report names builder {claimed}, but the head was built by "
+                f"{', '.join(builders)}")
     return None
 
 
@@ -185,11 +191,15 @@ def decide(
     short = head[:12]
     if facts.lookup_errors:
         return _defer("lookup failed: " + "; ".join(str(e) for e in facts.lookup_errors))
-    builder = norm_name(facts.builder) or None
-    if builder is None and policy.require_builder:
+    builders: list[str] = []
+    for name in (facts.builder, *facts.co_builders):
+        name = norm_name(name)
+        if name and name not in builders:
+            builders.append(name)
+    if not builders and policy.require_builder:
         return _defer("builder unknown, and the policy requires one")
-    if builder:
-        problem = _identity_problem(builder, "builder", ids, policy)
+    for name in builders:
+        problem = _identity_problem(name, "builder", ids, policy)
         if problem:
             return _defer(problem)
 
@@ -215,7 +225,7 @@ def decide(
 
     rejected: list[str] = []
     for r in mine:
-        problem = _proof_problem(r, builder, trust, ids, policy, now)
+        problem = _proof_problem(r, builders, trust, ids, policy, now)
         if problem is None:
             return Decision(
                 True, f"full pass on {short} by {_who(r)} (key {r['key_id']})", proof=r

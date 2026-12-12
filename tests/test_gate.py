@@ -265,3 +265,39 @@ def test_parse_identities_rejects_bad_shapes():
         parse_identities('[groups]\nm1 = "alice"\n')
     assert parse_identities("").groups == {}
     assert Identities().groups_of("x") == []
+
+
+# --- everyone who touched the change is a builder ----------------------------------------------
+
+def test_verifier_who_also_committed_to_the_change_defers(verifier):
+    d = run([signed(verifier)], trust_of(verifier), co_builders=("bob", "Verifier-A"))
+    assert_defer(d, "self-verification")
+
+
+def test_verifier_sharing_a_machine_with_a_co_builder_defers(verifier):
+    ids = parse_identities('[groups]\nm1 = ["bob", "verifier-a"]\n')
+    d = run([signed(verifier)], trust_of(verifier), identities=ids, co_builders=("bob",))
+    assert_defer(d, "shares a machine", "bob")
+
+
+def test_independent_co_builders_still_allow(other_verifier):
+    d = run([signed(other_verifier)], trust_of(other_verifier), identities=IDS,
+            co_builders=("bob",))
+    assert d.allow
+
+
+def test_co_builders_alone_satisfy_require_builder(other_verifier):
+    assert run([signed(other_verifier)], trust_of(other_verifier), builder=None,
+               co_builders=("bob",)).allow
+
+
+def test_report_builder_may_match_a_co_builder(other_verifier):
+    report = signed(other_verifier, builder="bob")
+    assert run([report], trust_of(other_verifier), co_builders=("bob",)).allow
+
+
+def test_co_builder_in_two_groups_defers(other_verifier):
+    ids = parse_identities('[groups]\nm1 = ["bob"]\nm2 = ["bob"]\nm3 = ["verifier-b"]\n')
+    d = run([signed(other_verifier)], trust_of(other_verifier), identities=ids,
+            co_builders=("bob",))
+    assert_defer(d, "builder bob", "several")

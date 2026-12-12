@@ -12,6 +12,7 @@ from exact_merge_gate.cli import main
 from exact_merge_gate.store import DirStore
 
 PY = sys.executable
+TRUST_REF = ("--trust-ref", "main")  # read the trust file from the protected branch
 
 
 @pytest.fixture
@@ -28,6 +29,11 @@ def setup(tmp_path, repo):
 
 def cli(env, *args, **kw):
     return main(list(args), env=env, **kw)
+
+
+def check(env, repo, head, *extra, builder="alice"):
+    return cli(env, "check", "--workdir", str(repo), "--head", head, "--builder", builder,
+               *TRUST_REF, *extra)
 
 
 def record_pass(repo, key_path, env, *extra):
@@ -47,10 +53,9 @@ def test_record_then_check(setup, capsys):
     head = git(repo, "rev-parse", "HEAD")
     assert record_pass(repo, key_path, env) == 0
     capsys.readouterr()
-    assert cli(env, "check", "--workdir", str(repo), "--head", head, "--builder", "alice") == 0
+    assert check(env, repo, head) == 0
     assert capsys.readouterr().out.startswith("allow:")
-    assert cli(env, "check", "--workdir", str(repo), "--head", head,
-               "--builder", "verifier-a") == 4
+    assert check(env, repo, head, builder="verifier-a") == 4
     assert "self-verification" in capsys.readouterr().out
 
 
@@ -61,8 +66,7 @@ def test_record_fail_exit_code_and_red_blocks(setup, capsys):
     assert cli(env, "record", "--workdir", str(repo), "--verifier", "verifier-a",
                "--key", str(key_path), "--", PY, "-c", "raise SystemExit(1)") == 1
     capsys.readouterr()
-    assert cli(env, "check", "--workdir", str(repo), "--head", head, "--builder", "alice",
-               "--json") == 4
+    assert check(env, repo, head, "--json") == 4
     out = json.loads(capsys.readouterr().out)
     assert out["allow"] is False and out["exit_code"] == 4 and "fail report" in out["reason"]
 
@@ -78,21 +82,22 @@ def test_check_with_notes_only(setup, capsys, tmp_path):
     repo, key_path, env = setup
     head = git(repo, "rev-parse", "HEAD")
     assert record_pass(repo, key_path, env, "--notes", "--store", str(tmp_path / "a")) == 0
-    assert cli(env, "check", "--workdir", str(repo), "--head", head, "--builder", "alice",
-               "--notes", "--store", str(tmp_path / "empty")) == 0
+    assert check(env, repo, head, "--notes", "--store", str(tmp_path / "empty")) == 0
 
 
-def test_missing_trust_file_defers(setup, capsys):
+def test_missing_trust_file_defers(setup, capsys, tmp_path):
     repo, _, env = setup
+    assert check(env, repo, "a" * 40, "--trust", "nope") == 4
+    assert "lookup failed" in capsys.readouterr().out
     assert cli(env, "check", "--workdir", str(repo), "--head", "a" * 40, "--builder", "alice",
-               "--trust", "nope") == 4
+               "--trust", str(tmp_path / "nope")) == 4
     assert "lookup failed" in capsys.readouterr().out
 
 
 def test_explicit_missing_identities_file_defers(setup, capsys):
     repo, _, env = setup
-    assert cli(env, "check", "--workdir", str(repo), "--head", "a" * 40, "--builder", "alice",
-               "--identities", "missing.toml") == 4
+    assert check(env, repo, "a" * 40, "--identities", "missing.toml") == 4
+    assert "lookup failed" in capsys.readouterr().out
 
 
 def test_trust_ref_ignores_a_trust_file_edited_in_the_work_tree(setup, capsys):
@@ -105,9 +110,50 @@ def test_trust_ref_ignores_a_trust_file_edited_in_the_work_tree(setup, capsys):
     reports = Path(env["EXACT_MERGE_GATE_HOME"]) / "reports"
     DirStore(reports).save(signed(mallory, repo="acme/app", sha=head))
     args = ["check", "--workdir", str(repo), "--head", head, "--builder", "alice"]
-    assert cli(env, *args) == 0                       # the edited work tree trusts mallory
-    assert cli(env, *args, "--trust-ref", "main") == 4  # the protected branch does not
+    assert cli(env, *args, "--trust-ref", "main") == 4  # the protected branch does not trust it
     assert "unknown key" in capsys.readouterr().out
+    assert cli(env, *args) == 4  # and the edited work tree is never read at all
+    assert "inside the work tree" in capsys.readouterr().out
+
+
+def test_trust_file_in_the_work_tree_is_refused_even_through_dot_dot(setup, capsys):
+    repo, _, env = setup
+    sub = repo / "sub"
+    sub.mkdir()
+    assert cli(env, "check", "--workdir", str(sub), "--head", "a" * 40, "--builder", "alice",
+               "--trust", "../.exact-merge-gate/trusted_keys") == 4
+    assert "inside the work tree" in capsys.readouterr().out
+
+
+def test_identities_in_the_work_tree_are_refused(setup, capsys, tmp_path):
+    """Deleting a group from an in-tree identities file would make a verifier look
+    independent, so even an outside trust file does not make an in-tree one safe."""
+    repo, key_path, env = setup
+    outside = tmp_path / "trusted_keys"
+    outside.write_text((repo / ".exact-merge-gate" / "trusted_keys").read_text())
+    head = git(repo, "rev-parse", "HEAD")
+    assert record_pass(repo, key_path, env) == 0
+    capsys.readouterr()
+    base = ["check", "--workdir", str(repo), "--head", head, "--builder", "alice",
+            "--trust", str(outside)]
+    assert cli(env, *base) == 0  # identities default to the trust file's folder, outside
+    assert cli(env, *base, "--identities", ".exact-merge-gate/identities.toml") == 4
+    assert "inside the work tree" in capsys.readouterr().out
+
+
+def test_outside_a_git_checkout_the_trust_file_is_read_from_disk(setup, capsys, tmp_path):
+    repo, key_path, env = setup
+    outside = tmp_path / "cfg"
+    outside.mkdir()
+    (outside / "trusted_keys").write_text((repo / ".exact-merge-gate" / "trusted_keys")
+                                          .read_text())
+    (outside / "identities.toml").write_text('[groups]\nm = ["alice", "verifier-a"]\n')
+    head = git(repo, "rev-parse", "HEAD")
+    assert record_pass(repo, key_path, env) == 0
+    capsys.readouterr()
+    assert cli(env, "check", "--workdir", str(outside), "--head", head, "--builder", "alice",
+               "--trust", "trusted_keys") == 4
+    assert "shares a machine" in capsys.readouterr().out  # the sibling identities file counts
 
 
 def test_trust_ref_reads_identities_at_the_ref(setup, capsys):
@@ -119,21 +165,26 @@ def test_trust_ref_reads_identities_at_the_ref(setup, capsys):
     head = git(repo, "rev-parse", "HEAD")
     assert record_pass(repo, key_path, env) == 0
     capsys.readouterr()
-    assert cli(env, "check", "--workdir", str(repo), "--head", head, "--builder", "alice",
-               "--trust-ref", "main") == 4
+    assert check(env, repo, head) == 4
     assert "shares a machine" in capsys.readouterr().out
 
 
 # --- merge ----------------------------------------------------------------------------------------
 
 class FakeGitHub:
-    def __init__(self, head, *, state="open", draft=False, author="alice", merge_status=200):
+    def __init__(self, head, *, state="open", draft=False, author="alice", merge_status=200,
+                 commits=None):
         self.head, self.state, self.draft, self.author = head, state, draft, author
         self.merge_status = merge_status
+        self.commits = commits if commits is not None else [
+            {"sha": head, "author": {"login": author}, "committer": {"login": "web-flow"}}]
         self.calls = []
 
     def __call__(self, method, url, headers, body):
         self.calls.append((method, url, headers, json.loads(body) if body else None))
+        if method == "GET" and "/commits?" in url:
+            page = int(url.rsplit("page=", 1)[1])
+            return 200, self.commits[(page - 1) * 100 : page * 100]
         if method == "GET":
             return 200, {"state": self.state, "draft": self.draft,
                          "head": {"sha": self.head}, "user": {"login": self.author}}
@@ -148,7 +199,8 @@ class FakeGitHub:
 
 def merge(env, repo, http, *extra):
     env = {**env, "GITHUB_TOKEN": "test-token"}
-    return main(["merge", "--workdir", str(repo), "--pr", "7", *extra], env=env, http=http)
+    return main(["merge", "--workdir", str(repo), "--pr", "7", *TRUST_REF, *extra], env=env,
+                http=http)
 
 
 def test_merge_passes_the_exact_sha_and_never_squashes_by_default(setup, capsys):
@@ -228,3 +280,94 @@ def test_merge_lookup_failure_defers(setup, capsys):
     repo, _, env = setup
     assert merge(env, repo, lambda *a: (500, None)) == 4
     assert "lookup failed" in capsys.readouterr().out
+
+
+def test_merge_treats_every_commit_author_as_a_builder(setup, capsys):
+    """verifier-a pushed a commit onto alice's pull request: it may not verify that head."""
+    repo, key_path, env = setup
+    head = git(repo, "rev-parse", "HEAD")
+    record_pass(repo, key_path, env)
+    commits = [{"sha": "1" * 40, "author": {"login": "alice"}, "committer": {"login": "alice"}},
+               {"sha": head, "author": {"login": "Verifier-A"},
+                "committer": {"login": "web-flow"}}]
+    fake = FakeGitHub(head, commits=commits)
+    assert merge(env, repo, fake) == 4
+    assert fake.puts == [] and "self-verification" in capsys.readouterr().out
+
+
+def test_merge_defers_on_commits_github_cannot_attribute(setup, capsys):
+    repo, key_path, env = setup
+    head = git(repo, "rev-parse", "HEAD")
+    record_pass(repo, key_path, env)
+    commits = [{"sha": head, "author": None, "committer": {"login": "web-flow"}}]
+    fake = FakeGitHub(head, commits=commits)
+    assert merge(env, repo, fake) == 4
+    assert fake.puts == [] and "links to no account" in capsys.readouterr().out
+    assert merge(env, repo, fake, "--builder", "alice") == 0  # the operator names the builder
+
+
+def test_merge_reads_every_page_of_commits(setup, capsys):
+    repo, key_path, env = setup
+    head = git(repo, "rev-parse", "HEAD")
+    record_pass(repo, key_path, env)
+    commits = [{"sha": f"{i:040x}", "author": {"login": "alice"},
+                "committer": {"login": "alice"}} for i in range(150)]
+    commits[-1]["author"] = {"login": "verifier-a"}
+    assert merge(env, repo, FakeGitHub(head, commits=commits)) == 4
+    assert "self-verification" in capsys.readouterr().out
+    too_many = commits[:1] * 250
+    assert merge(env, repo, FakeGitHub(head, commits=too_many)) == 4
+    assert "cannot list them all" in capsys.readouterr().out
+
+
+def test_merge_network_failure_defers_without_a_traceback(setup, capsys):
+    from exact_merge_gate.github import GitHubError
+
+    repo, key_path, env = setup
+    head = git(repo, "rev-parse", "HEAD")
+    record_pass(repo, key_path, env)
+    fake = FakeGitHub(head)
+
+    def flaky(method, url, headers, body):
+        if method == "PUT":
+            raise GitHubError("PUT request got no answer: timed out")
+        return fake(method, url, headers, body)
+
+    assert merge(env, repo, flaky) == 4
+    assert "unknown whether GitHub merged" in capsys.readouterr().out
+
+
+def test_unexpected_errors_defer_with_exit_4(setup, capsys):
+    repo, _, env = setup
+
+    def broken_http(*_):
+        raise RuntimeError("boom")
+
+    assert merge(env, repo, broken_http) == 4
+    assert "internal error" in capsys.readouterr().out
+
+
+def test_merge_rejects_a_repo_that_is_not_owner_slash_name(setup, capsys):
+    repo, _, env = setup
+    fake = FakeGitHub("a" * 40)
+    env = {**env, "EXACT_MERGE_GATE_REPO": "acme/app/../../user"}
+    assert merge(env, repo, fake) == 4
+    assert fake.calls == [] and "owner/name" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_hours_and_timeouts_must_be_positive(setup, value):
+    repo, key_path, env = setup
+    with pytest.raises(SystemExit) as exc:
+        check(env, repo, "a" * 40, "--max-age-hours", value)
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit):
+        record_pass(repo, key_path, env, "--timeout", value)
+
+
+def test_record_reports_a_store_it_could_not_save_to(setup, capsys, tmp_path):
+    repo, key_path, env = setup
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    assert record_pass(repo, key_path, env, "--store", str(blocker / "reports")) == 3
+    assert "could not be saved everywhere" in capsys.readouterr().err
