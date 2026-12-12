@@ -16,3 +16,6 @@ All notable changes to this project are listed here. The format follows
 - Directory store and git notes store, with `sync` to share notes through a git remote.
 - CLI: `keygen`, `record`, `check`, `merge` (GitHub REST merge with the `sha` parameter) and
   `sync`.
+- `check` and `merge` refuse a trust or identities file inside the work tree unless it is read
+  from a protected ref with `--trust-ref`.
+- `merge` treats every author and committer of the pull request's commits as a builder.

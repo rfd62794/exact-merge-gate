@@ -65,7 +65,9 @@ defer: no merge proof for 1adb049934e2: self-verification: verifier verifier-a i
 exit 4
 ```
 
-(Your sha and key id will differ.) For a tour of the other rules (forged reports, a moved head,
+(Your sha and key id will differ.) The quickstart keeps the trust file outside the repository.
+In a real project you keep it on your protected branch and pass `--trust-ref origin/main`; see
+the trust model below. For a tour of the other rules (forged reports, a moved head,
 a red report, a verifier on the builder's machine) run `uv run python examples/walkthrough.py`
 from a clone.
 
@@ -76,20 +78,31 @@ from a clone.
 | Command | What it does | Exit codes |
 | --- | --- | --- |
 | `keygen --name N` | Writes `N.key` (mode 600) and `N.pub`, prints the trust line | 0, 1 |
-| `record ... -- CMD` | Runs `CMD` on the current `HEAD`, signs and stores a report | 0 pass, 1 non-pass recorded, 3 refused |
+| `record ... -- CMD` | Runs `CMD` on the current `HEAD`, signs and stores a report | 0 pass, 1 non-pass recorded, 3 refused or not saved everywhere |
 | `check --head SHA --builder B` | Decides; prints `allow:` or `defer:` and a reason | 0 allow, 4 defer |
-| `merge --pr N` | Reads the PR from GitHub, checks its head, then merges with `sha=<head>` | 0 merged, 4 deferred |
+| `merge --pr N` | Reads the PR and its commits from GitHub, checks its head, then merges with `sha=<head>` | 0 merged, 4 deferred |
 | `sync` | Fetches, unions and pushes the git notes that hold reports | 0, 1 |
 
 `record` refuses (and writes nothing) when the work tree has uncommitted or untracked changes,
 or when `HEAD` moves while the tests run, because then the result would not be about `HEAD`. It
-marks a run as `rerun_only` when the command uses `--lf`, `--last-failed`, `--sw` or
-`--stepwise`, and downgrades a `full` run to `partial` when pytest reports deselected tests.
+marks a run as `rerun_only` when the command uses `--lf`, `--last-failed`, `--sw`,
+`--stepwise`, `--sw-skip` or `--stepwise-skip` (also inside a wrapped command such as
+`sh -c "pytest --lf"`), and downgrades a `full` run to `partial` when pytest reports deselected
+tests. With `--timeout`, the whole process group is killed, so `uv run pytest` or a shell
+wrapper cannot leave the tests running.
 
 `merge` calls GitHub's REST merge endpoint with the `sha` parameter, so GitHub itself refuses
 (HTTP 409) if the branch moved between the check and the merge. The default method is `merge`;
 `--method rebase` or `--method squash` must be asked for. The token is read from
-`$GITHUB_TOKEN` (or `--token-env`) and never printed. The builder defaults to the PR author.
+`$GITHUB_TOKEN` (or `--token-env`) and never printed.
+
+The builder defaults to the PR author, and every author and committer of the PR's commits
+counts as a builder too (GitHub's own `web-flow` committer aside): someone who pushed a commit
+onto another person's PR built part of its head and may not verify it. If GitHub cannot link a
+commit's author or committer to an account, `merge` defers unless you name the builder with
+`--builder`. A network error before the merge call defers; one during it defers and says that
+the outcome is unknown. `check` and `merge` answer exit code 4 for any unexpected error, never a
+traceback.
 
 ### The decision
 
@@ -101,8 +114,9 @@ you pass one. It allows only when one report:
 3. is well formed and signed by a key the trust file lists for the verifier it names,
 4. has no failures or errors in its counts and did not run zero tests,
 5. has not expired, is not older than `--max-age-hours` if set, and did not finish in the future,
-6. comes from a verifier who is not the builder, and not in the same identity group as the
-   builder (the builder passed to the gate, or the builder named in the report).
+6. comes from a verifier who is not a builder, and not in the same identity group as one (the
+   builder passed to the gate, any other contributor such as a commit author on the PR, or the
+   builder named in the report).
 
 It defers, with a reason and exit code 4, on everything else, including:
 
@@ -114,15 +128,20 @@ It defers, with a reason and exit code 4, on everything else, including:
 - a key that the trust file lists under two identities, or an identity listed in two groups,
 - an unknown builder (unless `--no-require-builder`),
 - a report that names a different builder than the gate was told,
-- any lookup error: an unreadable report file or note line, a missing trust file, a git error.
+- any lookup error: an unreadable report file or note line (duplicate JSON keys included), a
+  report filed under one commit that names another, a missing trust file, a git error,
+- a trust or identities file read from the work tree without `--trust-ref` (see below).
 
 A `pass` that is rejected never blocks; a better report for the same head can still allow.
 An `expired` run (the test command hit `--timeout`) is not proof and does not block.
 
 ### Report format
 
-One JSON object per run. The verifier signs the canonical JSON (sorted keys, no spaces, ASCII)
-of every field except `signature`:
+One JSON object per run. The verifier signs the canonical JSON of every field except
+`signature`: exactly Python's `json.dumps(body, sort_keys=True, separators=(",", ":"),
+ensure_ascii=True)`, so keys sorted by code point, no whitespace, and every non-ASCII character
+escaped as `\uXXXX` (a surrogate pair above U+FFFF). The signature covers the parsed values, so
+any change to a value, a key or a JSON type (`1`, `1.0`, `true`) breaks it:
 
 ```json
 {
@@ -165,10 +184,13 @@ Both stores are append-only. To get past a red report, push a new commit.
 - **Trust file** (`.exact-merge-gate/trusted_keys`), one line per key:
   `verifier-a ed25519:<base64 public key>`. It decides which identity each key speaks for, so it
   should live on your protected default branch and change only through a reviewed merge. Pass
-  `--trust-ref origin/main` to read it (and the identities file) from that ref rather than the
-  work tree; otherwise a pull request could add its own key and trust itself.
-- **Identities file** (`.exact-merge-gate/identities.toml`, optional), groups of names that
-  share a machine or install:
+  `--trust-ref origin/main` to read it (and the identities file) from that ref. Without
+  `--trust-ref`, `check` and `merge` refuse (exit 4) a trust or identities file inside the git
+  work tree, because the work tree may hold the very change being judged, which could add its
+  own key or drop a group. A file outside any checkout (an absolute path you control) is read
+  from disk.
+- **Identities file** (`identities.toml` next to the trust file, optional), groups of names
+  that share a machine or install:
 
   ```toml
   [groups]
@@ -181,14 +203,20 @@ Both stores are append-only. To get past a red report, push a new commit.
 - **Keys** stay on the verifier's machine with mode 600; `record` refuses a key file other users
   can read. Several keys may share one identity (for rotation): add a line, and remove the old
   one when you are done with it.
+- **The test command runs the change's own code.** `record` does not sandbox it: the tests run
+  as the user who holds the signing key and can write the report store, so a hostile change
+  could read the key or delete a red report. Run untrusted changes in a container or as a
+  separate user that cannot read the key or the store, and sign outside it.
+- **The stores are append-only by convention.** Anyone who can write the report directory, or
+  force-push the notes ref on your remote, can delete a red report. Protect both.
 
 ## Comparison with existing tools
 
 These are good tools, and several are far more complete. The difference here is narrow: what
 counts as evidence.
 
-- **bors-ng** pioneered testing the merge result before landing it on GitHub. The project was
-  archived in 2024.
+- **bors-ng** pioneered testing the merge result before landing it on GitHub. It is no longer
+  maintained, and its authors point users to GitHub merge queue.
 - **Kodiak** and **Bulldozer** are GitHub apps that merge (and update) pull requests once the
   branch protection requirements are met. They trust the status checks GitHub reports.
 - **Zuul** and **Prow** are full gating and CI systems with speculative merge testing. They run
@@ -216,7 +244,12 @@ of the above or be used on its own.
 - **Red is permanent for a sha.** A flaky test that fails once blocks that commit. This is on
   purpose; push a fix or a new commit.
 - **Tier is the verifier's signed claim.** `record` catches common cases (deselected tests,
-  rerun flags), not every way to run fewer tests.
+  rerun flags), not every way to run fewer tests. Running one test file still records `full`,
+  and the change under test controls its own test configuration (it can skip or delete tests).
+  A pass after retries from a plugin such as pytest-rerunfailures counts as a pass.
+- **Unknown counts are allowed.** When `record` cannot parse a test summary, the counts are
+  `null` and a zero exit code is still a pass. A command that runs nothing and exits 0 would
+  pass; review the `command` field when you add a verifier.
 - No GitHub App, webhook server, queue, or GitLab support. `merge` is a thin REST call.
 - No key revocation lists or rotation chains; remove a key from the trust file to revoke it.
 
