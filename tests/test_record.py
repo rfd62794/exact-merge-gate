@@ -98,3 +98,21 @@ def test_missing_command_and_bad_tier_refused(repo):
         rec(repo, [PY], tier="quick")
     with pytest.raises(RecordError, match="could not start"):
         rec(repo, ["definitely-not-a-real-command-xyz"])
+
+
+@pytest.mark.parametrize("argv", [["pytest", "--sw-skip"], ["pytest", "--stepwise-skip"],
+                                  ["sh", "-c", "pytest -q --lf"], ["make", "test ARGS=--lf"]])
+def test_rerun_flags_are_found_inside_wrapped_commands(argv):
+    assert is_rerun_only(argv)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups are POSIX")
+def test_timeout_kills_the_children_of_a_wrapper(repo):
+    import time
+
+    child = "import time; time.sleep(30)"
+    wrapper = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {child!r}])"
+    start = time.monotonic()
+    report = rec(repo, [PY, "-c", wrapper], timeout=0.5)
+    assert report["outcome"] == "expired"
+    assert time.monotonic() - start < 10

@@ -113,3 +113,33 @@ def test_any_change_after_signing_breaks_the_signature(verifier, field):
                      "tier": "partial", "sha": "c" * 40, "builder": "mallory",
                      "finished_at": "2026-06-01T11:59:00Z", "command": "true"}[field]
     assert "does not verify" in rpt.signature_problem(report, trust_of(verifier))
+
+
+def test_signature_covers_values_not_their_spelling(verifier):
+    """Escaped and literal non-ASCII text parse to the same value and share a signature."""
+    import json
+
+    report = signed(verifier, command="pytest -k 'café or \U0001f600'")
+    text = json.dumps(report, ensure_ascii=False)
+    assert "café" in text and rpt.canonical(report).isascii()
+    again = json.loads(json.dumps(report, ensure_ascii=True))
+    assert rpt.signature_problem(again, trust_of(verifier)) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"command": "pytest -k 'café'"},   # same look, different code points
+     {"rerun_only": 0},                       # false and 0 are different JSON
+     {"builder": ""},                         # null and "" are different JSON
+     {"counts": {"passed": 12.0, "failed": 0, "errors": 0, "skipped": 1}}],
+)
+def test_signature_cannot_be_reused_for_a_lookalike_report(verifier, change):
+    report = signed(verifier, command="pytest -k 'café'")
+    assert rpt.canonical({**report, **change}) != rpt.canonical(report)
+    assert "does not verify" in rpt.signature_problem({**report, **change}, trust_of(verifier))
+
+
+def test_loads_refuses_duplicate_keys():
+    with pytest.raises(ValueError, match="duplicate"):
+        rpt.loads('{"outcome": "fail", "outcome": "pass"}')
+    assert rpt.loads('{"a": {"b": 1}}') == {"a": {"b": 1}}

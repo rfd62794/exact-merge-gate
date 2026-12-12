@@ -6,8 +6,10 @@ the run, or a HEAD that moved while the tests ran.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -20,8 +22,11 @@ from pathlib import Path
 from . import report as rpt
 from .store import GitRunner, run_git
 
-# Flags that make a test runner run only what failed last time.
-RERUN_FLAGS = frozenset({"--lf", "--last-failed", "--sw", "--stepwise", "--rerun-failed"})
+# Flags that make a test runner run only what failed last time, or stop and resume there.
+RERUN_FLAGS = frozenset({
+    "--lf", "--last-failed", "--sw", "--stepwise", "--sw-skip", "--stepwise-skip",
+    "--rerun-failed",
+})
 
 _PYTEST_PART = re.compile(r"(\d+) (passed|failed|errors?|skipped|deselected)\b")
 _UNITTEST_RAN = re.compile(r"^Ran (\d+) tests? in ")
@@ -80,28 +85,44 @@ def parse_counts(lines: Sequence[str]) -> tuple[dict, int]:
 
 
 def is_rerun_only(argv: Sequence[str]) -> bool:
-    return any(arg in RERUN_FLAGS for arg in argv)
+    """Does the command use a rerun flag? Words inside one argument are checked too, so
+    `sh -c "pytest --lf"` and `make test ARGS=--lf` count."""
+    return any(word in RERUN_FLAGS for arg in argv for word in re.split(r"[\s=]+", str(arg)))
 
 
 def run_command(argv: Sequence[str], cwd: Path, timeout: float | None = None,
                 echo: Callable[[str], None] | None = None) -> RunResult:
-    """Run `argv`, streaming its output through `echo`, keeping the last lines."""
+    """Run `argv`, streaming its output through `echo`, keeping the last lines.
+
+    On POSIX the command gets its own process group and a timeout kills the whole group, so
+    a wrapper (`uv run pytest`, `sh -c ...`) cannot leave its children running."""
     echo = echo or (lambda line: print(line, end="", file=sys.stderr))
     started = datetime.now(UTC)
     tail: deque[str] = deque(maxlen=200)
+    posix = os.name != "nt"
     try:
         proc = subprocess.Popen(
-            list(argv), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            list(argv), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            errors="replace", start_new_session=posix,
         )
     except OSError as exc:
         raise RecordError(f"could not start {argv[0]!r}: {exc}") from exc
     killed = threading.Event()
 
-    def kill() -> None:
-        killed.set()
-        proc.kill()
+    def kill_all() -> None:
+        try:
+            if posix:
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass  # already gone
 
-    timer = threading.Timer(timeout, kill) if timeout else None
+    def on_timeout() -> None:
+        killed.set()
+        kill_all()
+
+    timer = threading.Timer(timeout, on_timeout) if timeout else None
     if timer:
         timer.start()
     try:
@@ -110,6 +131,9 @@ def run_command(argv: Sequence[str], cwd: Path, timeout: float | None = None,
             echo(line)
             tail.append(line.rstrip("\n"))
         code = proc.wait()
+    except BaseException:
+        kill_all()  # interrupted: do not leave the tests running in the background
+        raise
     finally:
         if timer:
             timer.cancel()

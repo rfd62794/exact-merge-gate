@@ -104,8 +104,30 @@ def make(
     }
 
 
+def _no_duplicates(pairs: list) -> dict:
+    keys_seen = [k for k, _ in pairs]
+    if len(set(keys_seen)) != len(keys_seen):
+        raise ValueError("duplicate key in JSON object")
+    return dict(pairs)
+
+
+def loads(text: str) -> object:
+    """Parse stored JSON, refusing duplicate keys.
+
+    Python keeps the last of two equal keys and other readers may keep the first, so a file
+    with `"outcome": "fail"` and `"outcome": "pass"` would mean different things to different
+    tools. Such a file is treated as unreadable."""
+    return json.loads(text, object_pairs_hook=_no_duplicates)
+
+
 def canonical(report: dict) -> bytes:
-    """The signed bytes: every field but `signature`, as canonical JSON."""
+    """The signed bytes: every field but `signature`, as canonical JSON.
+
+    Exactly `json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`:
+    keys sorted by code point, no whitespace, every non-ASCII character escaped as \\uXXXX
+    (surrogate pairs above U+FFFF). The signature covers the parsed values, so two files that
+    spell the same string differently (`"\\u00e9"` and `"é"`) carry the same signature, and
+    any change to a value, a key or a type (`1` against `1.0` against `true`) breaks it."""
     body = {k: v for k, v in report.items() if k != "signature"}
     return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
         "ascii"

@@ -111,3 +111,63 @@ def test_load_all_turns_exceptions_into_errors(tmp_path, verifier):
     good.save(signed(verifier))
     reports, others, errors = load_all([good, Broken()], "acme/widgets", HEAD)
     assert len(reports) == 1 and others == [] and "disk on fire" in errors[0]
+
+
+def test_dir_store_report_naming_another_commit_is_an_error(tmp_path, verifier):
+    """A red whose sha was damaged must not vanish silently: it might have blocked."""
+    store = DirStore(tmp_path)
+    path = store.save(signed(verifier))
+    bad = {**signed(verifier, outcome="fail"), "sha": OTHER}
+    (path.parent / "moved.json").write_text(json.dumps(bad))
+    (path.parent / "nosha.json").write_text(json.dumps({"outcome": "fail"}))
+    reports, errors = store.load("acme/widgets", HEAD)
+    assert len(reports) == 1 and len(errors) == 2
+    assert all("stored under" in e for e in errors)
+
+
+def test_dir_store_duplicate_keys_are_an_error(tmp_path, verifier):
+    store = DirStore(tmp_path)
+    path = store.save(signed(verifier))
+    text = path.read_text().replace('"outcome": "pass"', '"outcome": "fail", "outcome": "pass"')
+    path.write_text(text)
+    reports, errors = store.load("acme/widgets", HEAD)
+    assert reports == [] and "unreadable" in errors[0]
+
+
+def test_notes_line_naming_another_commit_is_an_error(repo, verifier):
+    sha = git(repo, "rev-parse", "HEAD")
+    git(repo, "notes", "--ref", "refs/notes/exact-merge-gate", "add", "-m",
+        json.dumps(signed(verifier, sha=OTHER, outcome="fail")), sha)
+    reports, errors = NotesStore(repo).load("acme/widgets", sha)
+    assert reports == [] and "stored under" in errors[0]
+
+
+def test_concurrent_note_saves_lose_nothing(repo, verifier):
+    import threading
+
+    sha = git(repo, "rev-parse", "HEAD")
+    store = NotesStore(repo)
+    failures = []
+
+    def save(i):
+        try:
+            store.save(signed(verifier, sha=sha, command=f"run {i}"))
+        except Exception as exc:  # noqa: BLE001
+            failures.append(exc)
+
+    threads = [threading.Thread(target=save, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    reports, errors = store.load("acme/widgets", sha)
+    assert failures == [] and errors == []
+    assert sorted(r["command"] for r in reports) == [f"run {i}" for i in range(8)]
+
+
+def test_a_stuck_lock_is_reported(repo, verifier):
+    sha = git(repo, "rev-parse", "HEAD")
+    (repo / ".git" / "exact-merge-gate-refs-notes-exact-merge-gate.lock").write_text("")
+    with pytest.raises(StoreError, match="held by another process"):
+        NotesStore(repo, lock_timeout=0.1).save(signed(verifier, sha=sha))
+
