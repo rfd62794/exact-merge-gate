@@ -23,6 +23,9 @@ classifiers = [
 ]
 dependencies = ["cryptography>=42"]
 
+[project.scripts]
+exact-merge-gate = "exact_merge_gate.cli:main"
+
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
 
